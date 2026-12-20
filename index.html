@@ -107,6 +107,9 @@
   .found .thumb { width: 84px; height: 84px; border-radius: 10px; background: var(--bg) center/contain no-repeat; position: relative; }
   .found .keep { position: absolute; top: 4px; left: 4px; width: 22px; height: 22px; accent-color: var(--accent); }
   .found select, .found input { margin-top: 0; padding: 8px 10px; font-size: 16px; }
+  .found .opts { display: grid; grid-template-columns: 48px minmax(0,1fr); gap: 6px; }
+  .found input[type=color] { width: 48px; height: 40px; padding: 2px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
+  .found .opts select[hidden] + * { grid-column: span 2; }
   .found .fields { display: grid; gap: 6px; }
   .found.off .thumb { opacity: .35; }
   #lassoWrap { position: relative; touch-action: none; margin-top: 10px; display: none; }
@@ -246,6 +249,10 @@
   <img id="sheetImg" alt="">
   <h3 id="sheetName" style="margin:12px 0 4px"></h3>
   <div class="note" id="sheetCat"></div>
+  <div class="opts" id="sheetStyle" style="display:grid;grid-template-columns:48px minmax(0,1fr);gap:8px;margin-top:10px">
+    <input type="color" id="sheetColor" aria-label="Main colour" style="width:48px;height:44px;padding:2px;border:1px solid var(--line);border-radius:10px;background:var(--bg)">
+    <select id="sheetShape" aria-label="Shape" style="margin-top:0"></select>
+  </div>
   <button class="btn danger" id="deleteItem">Remove from closet</button>
   <button class="btn secondary" id="closeSheet">Close</button>
 </dialog>
@@ -357,6 +364,7 @@ function openSheet(item) {
   $("sheetImg").src = URL.createObjectURL(item.image);
   $("sheetName").textContent = item.name || item.category;
   $("sheetCat").textContent = item.category + " · added " + new Date(item.added).toLocaleDateString();
+  if (window.fillSheetStyle) window.fillSheetStyle(item);
   $("sheet").showModal();
 }
 $("closeSheet").onclick = () => $("sheet").close();
@@ -465,10 +473,18 @@ async function detect() {
       const g = groups[key];
       for (let i = 0; i < m.data.length; i++) if (m.data[i]) g.data[i] = 255;
     }
+    const labelMasks = {};
+    for (const r of results) labelMasks[r.label] = r.mask.data;
+    const pc = document.createElement("canvas");
+    pc.width = w; pc.height = h;
+    const pctx = pc.getContext("2d");
+    pctx.drawImage(photoImg, 0, 0, w, h);
+    const photoPx = pctx.getImageData(0, 0, w, h).data;
     for (const g of Object.values(groups)) {
+      const style = analyzePiece(g.label, g.data, labelMasks, photoPx, w, h);
       const fill = FILLABLE.includes(g.label) ? occluder : null;
       const piece = await cutOutMask(g.data, g.w, g.h, fill);
-      if (piece) addFound(piece, LABEL_TO_CATEGORY[g.label], g.name === "Upper-clothes" ? "Top" : g.name);
+      if (piece) addFound(piece, LABEL_TO_CATEGORY[g.label], g.name === "Upper-clothes" ? "Top" : g.name, style);
     }
     $("aiCard").hidden = true;
     showReview();
@@ -669,19 +685,139 @@ function cropToBlob(src, x, y, cw, ch) {
   return new Promise(r => c.toBlob(r, "image/png"));
 }
 
+
+// ---------- Read a piece: main colour, print or plain, sleeve and leg length ----------
+const hex = (r, g, b) => "#" + [r, g, b].map(v => Math.round(Math.max(0, Math.min(255, v))).toString(16).padStart(2, "0")).join("");
+function analyzeColors(getPixel, count) {
+  // Sample up to 4000 fabric pixels and group them into 4 colours (k-means)
+  const step = Math.max(1, Math.floor(count / 4000)), pts = [];
+  for (let i = 0; i < count; i += step) { const p = getPixel(i); if (p) pts.push(p); }
+  if (!pts.length) return { color: "#888888", plain: true };
+  let cent = [0, 0.25, 0.5, 0.75].map(f => pts[Math.floor(f * (pts.length - 1))].slice());
+  const assign = new Array(pts.length).fill(0);
+  for (let it = 0; it < 10; it++) {
+    const sum = cent.map(() => [0, 0, 0, 0]);
+    pts.forEach((p, i) => {
+      let best = 0, bd = Infinity;
+      cent.forEach((c, k) => { const d = (p[0] - c[0]) ** 2 + (p[1] - c[1]) ** 2 + (p[2] - c[2]) ** 2; if (d < bd) { bd = d; best = k; } });
+      assign[i] = best; const sm = sum[best]; sm[0] += p[0]; sm[1] += p[1]; sm[2] += p[2]; sm[3]++;
+    });
+    cent = sum.map((sm, k) => sm[3] ? [sm[0] / sm[3], sm[1] / sm[3], sm[2] / sm[3]] : cent[k]);
+  }
+  const counts = cent.map((_, k) => assign.filter(a => a === k).length);
+  const main = cent[counts.indexOf(Math.max(...counts))];
+  // "Plain" if most of the fabric is close to the main colour (folds and shadows allowed)
+  let near = 0;
+  for (const p of pts) {
+    const dl = (p[0] + p[1] + p[2] - main[0] - main[1] - main[2]) / 3;        // brightness difference (shadows)
+    const dc = Math.hypot(p[0] - main[0] - dl, p[1] - main[1] - dl, p[2] - main[2] - dl);  // colour difference
+    if (dc < 38 && Math.abs(dl) < 90) near++;
+  }
+  // Fabric in photos looks a bit darker than it is; lift it slightly
+  return { color: hex(main[0] * 1.06 + 4, main[1] * 1.06 + 4, main[2] * 1.06 + 4), plain: near / pts.length > 0.8 };
+}
+
+function analyzePiece(label, mask, labelMasks, px, w, h) {
+  const style = analyzeColors(i => mask[i] ? [px[i * 4], px[i * 4 + 1], px[i * 4 + 2]] : null, mask.length);
+  let area = 0, y0 = h, y1 = 0;
+  for (let i = 0; i < mask.length; i++) if (mask[i]) { area++; const y = (i / w) | 0; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  const count = (names, from = 0, to = h) => {
+    let n = 0;
+    for (const nm of names) { const m = labelMasks[nm]; if (!m) continue; for (let i = from * w; i < Math.min(h, to) * w; i++) if (m[i]) n++; }
+    return n;
+  };
+  const arms = ["Left-arm", "Right-arm"], legs = ["Left-leg", "Right-leg"];
+  if (["Upper-clothes", "Dress"].includes(label)) {
+    const sh = y1 - y0;
+    const armAll = count(arms, y0, y1 + sh * 0.8);
+    const armTop = count(arms, y0, y0 + sh * 0.22);         // bare skin right at the shoulders
+    if (armAll < area * 0.1) style.sleeves = "long";
+    else if (armTop > area * 0.012) style.sleeves = "none";
+    else style.sleeves = "short";
+  }
+  if (label === "Pants") style.length = count(legs) > area * 0.25 ? "shorts" : "long";
+  if (label === "Skirt" || label === "Dress") {
+    const leg = count(legs);
+    const ratio = leg / area;
+    const key = label === "Skirt" ? "skirt-" : "";
+    style.length = key + (ratio > (label === "Skirt" ? 0.9 : 0.35) ? "short" : ratio > (label === "Skirt" ? 0.3 : 0.12) ? "knee" : "long");
+  }
+  if (label === "Skirt") style.length = style.length;  // e.g. "skirt-knee"
+  return style;
+}
+
+async function analyzeBlob(blob) {
+  const img = await blobToImage(blob);
+  const c = document.createElement("canvas");
+  const sc = Math.min(1, 256 / Math.max(img.naturalWidth, img.naturalHeight));
+  c.width = Math.max(1, Math.round(img.naturalWidth * sc)); c.height = Math.max(1, Math.round(img.naturalHeight * sc));
+  const ctx = c.getContext("2d");
+  ctx.drawImage(img, 0, 0, c.width, c.height);
+  URL.revokeObjectURL(img.src);
+  const d = ctx.getImageData(0, 0, c.width, c.height).data;
+  return analyzeColors(i => d[i * 4 + 3] > 200 ? [d[i * 4], d[i * 4 + 1], d[i * 4 + 2]] : null, c.width * c.height);
+}
+
+// Default shape for a category when the AI couldn't tell
+function defaultStyle(cat) {
+  if (cat === "Tops" || cat === "Dresses") return { sleeves: "short", length: cat === "Dresses" ? "knee" : undefined };
+  if (cat === "Outerwear") return { sleeves: "long" };
+  if (cat === "Bottoms") return { length: "long" };
+  return {};
+}
+
 // ---------- Review list ----------
-function addFound(blob, category, name) {
-  const item = { blob, category, name, keep: true, url: URL.createObjectURL(blob) };
+const SLEEVES = [["none", "Sleeveless / tank"], ["short", "Short sleeves"], ["long", "Long sleeves"]];
+const BOTTOM_LEN = [["shorts", "Shorts"], ["long", "Long pants"], ["skirt-short", "Short skirt"], ["skirt-knee", "Knee skirt"], ["skirt-long", "Long skirt"]];
+const DRESS_LEN = [["short", "Short dress"], ["knee", "Knee-length dress"], ["long", "Long dress"]];
+
+// Edit colour and shape of a saved item (from the closet's item sheet)
+window.fillSheetStyle = item => {
+  const c = item.category;
+  item.style = Object.assign(defaultStyle(c), item.style || {});
+  const opts = c === "Tops" || c === "Outerwear" ? SLEEVES : c === "Bottoms" ? BOTTOM_LEN : c === "Dresses" ? DRESS_LEN : null;
+  const key = opts === SLEEVES ? "sleeves" : "length";
+  const shape = $("sheetShape"), col = $("sheetColor");
+  shape.innerHTML = ""; shape.hidden = !opts;
+  if (opts) opts.forEach(([v, t]) => shape.add(new Option(t, v, false, v === item.style[key])));
+  col.value = item.style.color || "#888888";
+  if (!item.style.color) analyzeBlob(item.image).then(r => { Object.assign(item.style, r); col.value = r.color; putItem(item); });
+  const save = () => { putItem(item); textureCache.clear(); dress(); };
+  shape.onchange = () => { item.style[key] = shape.value; save(); };
+  col.onchange = () => { item.style.color = col.value; item.style.plain = true; save(); };
+};
+
+function addFound(blob, category, name, style) {
+  const item = { blob, category, name, keep: true, url: URL.createObjectURL(blob), style: Object.assign(defaultStyle(category), style || {}) };
   found.push(item);
   const row = document.createElement("div");
   row.className = "found";
   row.innerHTML = `<div class="thumb"><input type="checkbox" class="keep" checked aria-label="Keep this piece"></div>
-    <div class="fields"><select aria-label="Category"></select><input type="text" placeholder="Name (optional)" aria-label="Name"></div>`;
+    <div class="fields"><select aria-label="Category" class="cat"></select>
+      <div class="opts"><input type="color" aria-label="Main colour" class="col"><select aria-label="Shape" class="shape"></select></div>
+      <input type="text" placeholder="Name (optional)" aria-label="Name" class="nm">
+      <div class="note print" hidden>Has a print or design, so it's shown on the front of the 3D piece. For a sharper look, also scan a close, flat photo of it.</div></div>`;
   row.querySelector(".thumb").style.backgroundImage = `url(${item.url})`;
-  const sel = row.querySelector("select");
+  const sel = row.querySelector(".cat"), shape = row.querySelector(".shape"), col = row.querySelector(".col");
   CATEGORIES.forEach(c => sel.add(new Option(c, c, false, c === category)));
-  sel.onchange = () => item.category = sel.value;
-  const nm = row.querySelector("input[type=text]");
+  const fillShape = () => {
+    const c = item.category;
+    const opts = c === "Tops" || c === "Outerwear" ? SLEEVES : c === "Bottoms" ? BOTTOM_LEN : c === "Dresses" ? DRESS_LEN : null;
+    shape.innerHTML = "";
+    shape.hidden = !opts;
+    if (!opts) return;
+    const key = opts === SLEEVES ? "sleeves" : "length";
+    if (!opts.some(o => o[0] === item.style[key])) item.style[key] = defaultStyle(c)[key] || opts[0][0];
+    opts.forEach(([v, t]) => shape.add(new Option(t, v, false, v === item.style[key])));
+    shape.onchange = () => item.style[key] = shape.value;
+  };
+  sel.onchange = () => { item.category = sel.value; fillShape(); };
+  fillShape();
+  const setColorUI = () => { col.value = item.style.color || "#888888"; row.querySelector(".print").hidden = item.style.plain !== false; };
+  if (!item.style.color) analyzeBlob(blob).then(c => { Object.assign(item.style, c); setColorUI(); });
+  setColorUI();
+  col.oninput = () => { item.style.color = col.value; item.style.plain = true; row.querySelector(".print").hidden = true; };
+  const nm = row.querySelector(".nm");
   nm.value = name || "";
   nm.oninput = () => item.name = nm.value;
   row.querySelector(".keep").onchange = e => { item.keep = e.target.checked; row.classList.toggle("off", !item.keep); };
@@ -707,7 +843,7 @@ $("saveFound").onclick = async () => {
   if (!keep.length) return;
   $("saveFound").disabled = true;
   try {
-    for (const f of keep) await saveItem(f.blob, f.category, (f.name || "").trim());
+    for (const f of keep) await saveItem(f.blob, f.category, (f.name || "").trim(), f.style);
     resetScan();
   } finally { $("saveFound").disabled = false; }
 };
@@ -718,10 +854,10 @@ $("saveWhole").onclick = async () => {
   resetScan();
 };
 
-async function saveItem(image, category, name) {
+async function saveItem(image, category, name, style) {
   await putItem({
     id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random()),
-    image, category, name, added: Date.now()
+    image, category, name, style: style || null, added: Date.now()
   });
 }
 
@@ -888,52 +1024,76 @@ function resize() {
 function limb(a, b, radius, mat) {
   const A = new THREE.Vector3(...a), B = new THREE.Vector3(...b);
   const len = A.distanceTo(B);
-  const m = new THREE.Mesh(new THREE.CapsuleGeometry(radius, Math.max(0.001, len), 6, 16), mat);
+  const m = new THREE.Mesh(new THREE.CapsuleGeometry(radius, Math.max(0.001, len), 6, 20), mat);
   m.position.copy(A).add(B).multiplyScalar(0.5);
   m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), B.clone().sub(A).normalize());
   return m;
+}
+// open tube between two points (for sleeves and trouser legs, so ends look cut, not rounded)
+function tube(a, b, r1, r2, mat) {
+  const A = new THREE.Vector3(...a), B = new THREE.Vector3(...b);
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(r2, r1, A.distanceTo(B), 24, 1, true), mat);
+  m.position.copy(A).add(B).multiplyScalar(0.5);
+  m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), B.clone().sub(A).normalize());
+  return m;
+}
+const lerp3 = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+
+let S = null;   // the body "skeleton": joint positions and sizes, reused to fit clothes
+function skeleton() {
+  const M = measurements(), { h, y } = M;
+  const neckR = 0.028 * h * Math.sqrt(M.g);
+  const profile = [
+    [0.001, y.crotch - 0.01], [M.hipR * 0.85, y.crotch], [M.hipR, y.hip], [(M.hipR + M.waistR) / 2, (y.hip + y.waist) / 2],
+    [M.waistR, y.waist], [(M.waistR + M.chestR) / 2, (y.waist + y.chest) / 2], [M.chestR, y.chest],
+    [M.shoulderR * 0.98, y.shoulder - 0.03 * h], [M.shoulderR * 0.7, y.shoulder], [neckR * 1.3, y.shoulder + 0.012 * h],
+    [neckR, y.shoulder + 0.02 * h], [neckR, y.chin + 0.01 * h], [0.001, y.chin + 0.01 * h],
+  ];
+  const sk = { M, h, y, neckR, profile, arms: [], legs: [],
+    armR: 0.03 * h * M.g, foreR: 0.024 * h * M.g, thighR: M.hipR * 0.46, calfR: 0.036 * h * Math.sqrt(M.g) };
+  for (const s of [-1, 1]) {
+    const sh = [s * M.shoulderR * 0.95, y.shoulder - 0.025 * h, 0];
+    const el = [s * (M.shoulderR * 0.95 + 0.045 * h), y.shoulder - 0.19 * h, -0.01 * h];
+    const wr = [s * (M.shoulderR * 0.95 + 0.075 * h), y.shoulder - 0.345 * h, 0.01 * h];
+    sk.arms.push({ s, sh, el, wr });
+    const hip = [s * M.hipR * 0.5, y.crotch + 0.03 * h, 0];
+    const knee = [s * M.hipR * 0.42, y.knee, 0.004 * h];
+    const ank = [s * M.hipR * 0.38, y.ankle + 0.02 * h, -0.004 * h];
+    sk.legs.push({ s, hip, knee, ank });
+  }
+  return sk;
+}
+// torso radius at a height (from the side profile)
+function torsoR(yy) {
+  const P = S.profile;
+  for (let i = 1; i < P.length; i++) {
+    if (yy <= P[i][1]) { const t = (yy - P[i - 1][1]) / Math.max(1e-6, P[i][1] - P[i - 1][1]); return P[i - 1][0] + (P[i][0] - P[i - 1][0]) * Math.max(0, Math.min(1, t)); }
+  }
+  return P[P.length - 1][0];
 }
 
 function buildBody(resetCamera) {
   if (!THREE) return;
   bodyGroup.clear();
-  const M = measurements(), { h, y } = M;
+  S = skeleton();
+  const { h, y, M } = S;
   const mat = new THREE.MeshStandardMaterial({ color: 0xd9c4b0, roughness: 0.75 });
-  const neckR = 0.028 * h * Math.sqrt(M.g);
-
-  // Torso: a lathe (spun outline), squashed front-to-back
-  const pts = [
-    [0.001, y.crotch - 0.01], [M.hipR * 0.85, y.crotch], [M.hipR, y.hip], [(M.hipR + M.waistR) / 2, (y.hip + y.waist) / 2],
-    [M.waistR, y.waist], [(M.waistR + M.chestR) / 2, (y.waist + y.chest) / 2], [M.chestR, y.chest],
-    [M.shoulderR * 0.98, y.shoulder - 0.03 * h], [M.shoulderR * 0.7, y.shoulder], [neckR * 1.3, y.shoulder + 0.012 * h],
-    [neckR, y.shoulder + 0.02 * h], [neckR, y.chin + 0.01 * h], [0.001, y.chin + 0.01 * h],
-  ].map(([r, yy]) => new THREE.Vector2(r, yy));
-  const torso = new THREE.Mesh(new THREE.LatheGeometry(pts, 48), mat);
+  const torso = new THREE.Mesh(new THREE.LatheGeometry(S.profile.map(([r, yy]) => new THREE.Vector2(r, yy)), 48), mat);
   torso.scale.z = 0.7;
   bodyGroup.add(torso);
-
-  // Head
   const head = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 24), mat);
   head.scale.set(0.062 * h, 0.075 * h, 0.07 * h);
   head.position.set(0, y.top - 0.075 * h, 0.004 * h);
   bodyGroup.add(head);
-
-  // Arms (relaxed A-pose)
-  const armR = 0.03 * h * M.g, foreR = 0.024 * h * M.g;
-  for (const s of [-1, 1]) {
-    const sh = [s * M.shoulderR * 0.95, y.shoulder - 0.025 * h, 0];
-    const el = [s * (M.shoulderR * 0.95 + 0.045 * h), y.shoulder - 0.19 * h, -0.01 * h];
-    const wr = [s * (M.shoulderR * 0.95 + 0.075 * h), y.shoulder - 0.345 * h, 0.01 * h];
-    bodyGroup.add(limb(sh, el, armR, mat), limb(el, wr, foreR, mat));
+  for (const { s, sh, el, wr } of S.arms) {
+    bodyGroup.add(limb(sh, el, S.armR, mat), limb(el, wr, S.foreR, mat));
     const hand = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 12), mat);
     hand.scale.set(0.022 * h, 0.045 * h, 0.012 * h);
     hand.position.set(wr[0] + s * 0.006 * h, wr[1] - 0.045 * h, wr[2]);
     bodyGroup.add(hand);
-    // Legs
-    const hipJ = [s * M.hipR * 0.5, y.crotch + 0.03 * h, 0];
-    const knee = [s * M.hipR * 0.42, y.knee, 0.004 * h];
-    const ank = [s * M.hipR * 0.38, y.ankle + 0.02 * h, -0.004 * h];
-    bodyGroup.add(limb(hipJ, knee, M.hipR * 0.46, mat), limb(knee, ank, 0.036 * h * Math.sqrt(M.g), mat));
+  }
+  for (const { hip, knee, ank } of S.legs) {
+    bodyGroup.add(limb(hip, knee, S.thighR, mat), limb(knee, ank, S.calfR, mat));
     const foot = new THREE.Mesh(new THREE.CapsuleGeometry(0.022 * h, 0.08 * h, 4, 12), mat);
     foot.rotation.x = Math.PI / 2;
     foot.position.set(ank[0], 0.022 * h, 0.035 * h);
@@ -946,83 +1106,224 @@ function buildBody(resetCamera) {
   dress();
 }
 
-// ---------- Clothes ----------
-// Where each kind of item goes: anchor height, width, which way to anchor, wrap radius, layer
-function placement(cat, M) {
-  const { h, y } = M, big = Math.max(M.chestR, M.hipR);
-  switch (cat) {
-    case "Tops":       return { top: y.shoulder + 0.03 * h, w: M.shoulderR * 2 * 1.45, r: big * 1.08, layer: 3 };
-    case "Outerwear":  return { top: y.shoulder + 0.035 * h, w: M.shoulderR * 2 * 1.6, r: big * 1.16, layer: 6 };
-    case "Dresses":    return { top: y.shoulder + 0.025 * h, w: M.hipR * 2 * 1.35, r: big * 1.1, layer: 4 };
-    case "Bottoms":    return { top: y.waist + 0.015 * h, w: M.hipR * 2 * 1.18, r: M.hipR * 1.06, layer: 2, maxBottom: 0.01 * h };
-    case "Belts":      return { mid: y.waist - 0.005 * h, w: M.waistR * 2 * 1.15, r: big * 1.12, layer: 5 };
-    case "Shoes":      return { bottom: 0, w: M.hipR * 2 * 1.25, flat: true, z: 0.07 * h, layer: 3 };
-    case "Socks":      return { bottom: 0.015 * h, w: M.hipR * 2 * 1.0, flat: true, z: 0.04 * h, layer: 1 };
-    case "Hats":       return { bottom: y.top - 0.06 * h, w: 0.062 * h * 2 * 1.35, r: 0.07 * h, layer: 3 };
-    case "Sunglasses": return { mid: y.top - 0.068 * h, w: 0.062 * h * 2 * 1.05, r: 0.075 * h, layer: 4 };
-    case "Necklaces":  return { top: y.shoulder + 0.01 * h, w: M.chestR * 2 * 0.75, r: big * 1.09, layer: 7 };
-    case "Scarves":    return { top: y.shoulder + 0.03 * h, w: M.shoulderR * 2 * 0.9, r: big * 1.18, layer: 7 };
-    case "Bags":       return { mid: y.hip, w: 0.2 * h, flat: true, x: M.shoulderR + 0.12 * h, z: 0.03 * h, layer: 8 };
-    case "Bracelets":  return { mid: y.shoulder - 0.34 * h, w: 0.06 * h, flat: true, x: M.shoulderR * 0.95 + 0.075 * h, z: 0.03 * h, layer: 8 };
-    default:           return { top: y.chest + 0.05 * h, w: M.chestR * 2, r: big * 1.12, layer: 5 };
-  }
+// ---------- 3D clothes, drawn to fit the body ----------
+// Layer order: socks < bottoms < tops < dresses < belts < outerwear < accessories
+const LAYER = { Socks: 0, Bottoms: 1, Shoes: 1, Tops: 2, Dresses: 3, Belts: 4, Outerwear: 5, Scarves: 6, Necklaces: 6, Hats: 2, Sunglasses: 2, Bags: 7, Bracelets: 6, Other: 4 };
+
+function fabric(item, printTex) {
+  const st = item.style || {};
+  return new THREE.MeshStandardMaterial({ color: printTex ? 0xffffff : (st.color || "#888888"), map: printTex || null, roughness: 0.88, side: THREE.DoubleSide });
 }
 
-function getTexture(item) {
-  if (textureCache.has(item.id)) return textureCache.get(item.id);
-  const p = createImageBitmap(item.image, { imageOrientation: "flipY" }).then(bmp => {
-    const t = new THREE.Texture(bmp);
-    t.flipY = false;
+// The front of a torso-shaped piece, with the photo's print mapped onto it
+function torsoShell(yTop, yBottom, extra, mat, flare = 0, hemY = null) {
+  const pts = [], n = 18;
+  const yEnd = hemY ?? yBottom;
+  for (let i = 0; i <= n; i++) {
+    const yy = yEnd + (yTop - yEnd) * i / n;
+    let r = torsoR(Math.max(yy, S.y.crotch)) + extra;
+    if (yy < yBottom) r = Math.max(r, torsoR(yBottom) + extra) + flare * (yBottom - yy) / Math.max(1e-6, yBottom - yEnd);
+    pts.push(new THREE.Vector2(r, yy));
+  }
+  pts.push(new THREE.Vector2(S.neckR + extra * 1.2, yTop + 0.004 * S.h));
+  const geo = new THREE.LatheGeometry(pts, 48);
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.scale.z = 0.72;
+  return mesh;
+}
+
+// Map the print (front view) onto a garment: front faces get the picture, back gets the main colour
+function planarUV(mesh, x0, x1, y0, y1) {
+  const g = mesh.geometry, pos = g.attributes.position, uv = g.attributes.uv;
+  const v = new THREE.Vector3();
+  mesh.updateMatrix();
+  for (let i = 0; i < pos.count; i++) {
+    v.fromBufferAttribute(pos, i).applyMatrix4(mesh.matrix);
+    if (v.z < -0.002) uv.setXY(i, 0.004, 0.004);
+    else uv.setXY(i, (v.x - x0) / (x1 - x0), (v.y - y0) / (y1 - y0));
+  }
+  uv.needsUpdate = true;
+}
+
+async function printTexture(item, cropW) {
+  const st = item.style || {};
+  if (st.plain !== false) return null;
+  const key = item.id + ":" + cropW;
+  if (textureCache.has(key)) return textureCache.get(key);
+  const p = (async () => {
+    const img = await createImageBitmap(item.image);
+    const c = document.createElement("canvas");
+    c.width = c.height = 512;
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = st.color || "#888";
+    ctx.fillRect(0, 0, 512, 512);
+    // crop the middle (the body part, without sleeves) and fill the canvas with it
+    const sw = img.width * cropW, sx = (img.width - sw) / 2;
+    ctx.drawImage(img, sx, 0, sw, img.height, 8, 8, 496, 496);
+    const t = new THREE.CanvasTexture(c);
     t.colorSpace = THREE.SRGBColorSpace;
     t.anisotropy = 4;
-    t.needsUpdate = true;
-    return { tex: t, aspect: bmp.width / bmp.height };
-  });
-  textureCache.set(item.id, p);
+    return t;
+  })();
+  textureCache.set(key, p);
   return p;
+}
+
+async function garment(item) {
+  const h = S.h, y = S.y, st = Object.assign(defaultStyle(item.category), item.style || {});
+  const e = 0.006 * h + (LAYER[item.category] ?? 4) * 0.0045 * h;   // how far off the skin
+  const g = new THREE.Group();
+  const cat = item.category;
+
+  const addSleeves = (mat, sleeves, ex) => {
+    if (sleeves === "none") return;
+    for (const a of S.arms) {
+      const end = sleeves === "long" ? a.wr : lerp3(a.sh, a.el, 0.65);
+      const start = lerp3(a.sh, [0, a.sh[1] + 0.02 * h, 0], 0.12);
+      if (sleeves === "long") {
+        g.add(tube(start, a.el, S.armR + ex * 1.3, S.armR + ex, mat), tube(a.el, a.wr, S.foreR + ex * 1.2, S.foreR + ex * 1.1, mat));
+        g.add(limb(a.el, a.el, S.armR + ex * 0.9, mat));   // elbow joint
+      } else g.add(tube(start, end, S.armR + ex * 1.3, S.armR + ex * 1.1, mat));
+      const cap = new THREE.Mesh(new THREE.SphereGeometry(S.armR + ex * 1.3, 16, 12), mat);
+      cap.position.set(...start);
+      g.add(cap);
+    }
+  };
+
+  if (cat === "Tops" || cat === "Outerwear" || cat === "Dresses") {
+    const sleeves = st.sleeves || "short";
+    const tex = await printTexture(item, sleeves === "none" ? 0.92 : 0.6);
+    const mat = fabric(item, tex), plainMat = fabric({ style: { color: st.color } });
+    const topY = sleeves === "none" ? y.shoulder - 0.005 * h : y.shoulder + 0.012 * h;
+    let shell;
+    if (cat === "Dresses") {
+      const hem = st.length === "long" ? y.ankle + 0.03 * h : st.length === "short" ? (y.crotch + y.knee) / 2 : y.knee - 0.02 * h;
+      shell = torsoShell(topY, y.hip, e, mat, (y.hip - hem) * 0.35, hem);
+      planarUV(shell, -S.M.hipR * 1.6, S.M.hipR * 1.6, hem, topY);
+    } else {
+      const bottom = cat === "Outerwear" ? y.crotch - 0.03 * h : y.crotch + 0.005 * h;
+      shell = torsoShell(topY, bottom, e, mat);
+      const R = Math.max(S.M.chestR, S.M.hipR) + e;
+      planarUV(shell, -R, R, bottom, topY);
+    }
+    g.add(shell);
+    addSleeves(plainMat, sleeves, e);
+    if (cat === "Outerwear") {   // open front: a darker line down the middle
+      const zip = new THREE.Mesh(new THREE.BoxGeometry(0.006 * h, y.shoulder - y.crotch, 0.004 * h), new THREE.MeshStandardMaterial({ color: new THREE.Color(st.color || "#888").multiplyScalar(0.55) }));
+      zip.position.set(0, (y.shoulder + y.crotch) / 2 - 0.02 * h, (torsoR(y.chest) + e) * 0.72 + 0.002 * h);
+      g.add(zip);
+    }
+  } else if (cat === "Bottoms") {
+    const mat = fabric(item, null);
+    const len = st.length || "long";
+    if (len.startsWith("skirt")) {
+      const hem = len === "skirt-long" ? y.ankle + 0.04 * h : len === "skirt-short" ? (y.crotch + y.knee) / 2 + 0.03 * h : y.knee;
+      g.add(torsoShell(y.waist + 0.01 * h, y.hip, e, mat, (y.hip - hem) * 0.3, hem));
+    } else {
+      g.add(torsoShell(y.waist + 0.01 * h, y.crotch - 0.005 * h, e, mat));
+      for (const L of S.legs) {
+        if (len === "shorts") g.add(tube(L.hip, lerp3(L.hip, L.knee, 0.55), S.thighR + e * 1.2, S.thighR + e * 1.5, mat));
+        else {
+          const kneeR = Math.max(S.thighR, S.calfR) + e * 1.3;
+          g.add(tube(L.hip, L.knee, S.thighR + e * 1.2, kneeR, mat));
+          g.add(tube(L.knee, [L.ank[0], y.ankle - 0.005 * h, L.ank[2]], kneeR, S.calfR + e * 1.5, mat));
+          g.add(limb(L.knee, L.knee, kneeR, mat));
+        }
+        const top = new THREE.Mesh(new THREE.SphereGeometry(S.thighR + e * 1.2, 16, 12), mat);
+        top.position.set(...L.hip);
+        g.add(top);
+      }
+    }
+  } else if (cat === "Shoes") {
+    const mat = fabric(item, null);
+    const sole = new THREE.MeshStandardMaterial({ color: 0xf2f2f2, roughness: 0.6 });
+    for (const L of S.legs) {
+      const upper = new THREE.Mesh(new THREE.CapsuleGeometry(0.027 * h, 0.085 * h, 6, 16), mat);
+      upper.rotation.x = Math.PI / 2;
+      upper.scale.set(1, 1, 0.85);
+      upper.position.set(L.ank[0], 0.028 * h, 0.035 * h);
+      const s = new THREE.Mesh(new THREE.BoxGeometry(0.058 * h, 0.012 * h, 0.15 * h), sole);
+      s.position.set(L.ank[0], 0.006 * h, 0.035 * h);
+      const collar = tube([L.ank[0], 0.03 * h, -0.005 * h], [L.ank[0], 0.06 * h, -0.005 * h], S.calfR + 0.006 * h, S.calfR + 0.004 * h, mat);
+      g.add(upper, s, collar);
+    }
+  } else if (cat === "Socks") {
+    const mat = fabric(item, null);
+    for (const L of S.legs) g.add(tube([L.ank[0], 0.03 * h, L.ank[2]], [L.ank[0], y.ankle + 0.07 * h, L.ank[2]], S.calfR + e, S.calfR + e, mat));
+  } else if (cat === "Hats") {
+    const mat = fabric(item, null);
+    const crown = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16, 0, Math.PI * 2, 0, Math.PI / 2), mat);
+    crown.scale.set(0.066 * h, 0.06 * h, 0.074 * h);
+    crown.position.set(0, y.top - 0.06 * h, 0.004 * h);
+    const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.05 * h, 0.05 * h, 0.004 * h, 24, 1, false, -Math.PI / 2, Math.PI), mat);
+    brim.scale.set(1.2, 1, 1.3);
+    brim.position.set(0, y.top - 0.058 * h, 0.06 * h);
+    g.add(crown, brim);
+  } else if (cat === "Sunglasses") {
+    const mat = new THREE.MeshStandardMaterial({ color: st.color || "#111", roughness: 0.2, metalness: 0.3 });
+    for (const s of [-1, 1]) {
+      const lens = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 12), mat);
+      lens.scale.set(0.022 * h, 0.015 * h, 0.006 * h);
+      lens.position.set(s * 0.026 * h, y.top - 0.068 * h, 0.07 * h);
+      g.add(lens);
+    }
+    const bar = new THREE.Mesh(new THREE.BoxGeometry(0.11 * h, 0.003 * h, 0.003 * h), mat);
+    bar.position.set(0, y.top - 0.064 * h, 0.072 * h);
+    g.add(bar);
+  } else if (cat === "Belts") {
+    const r = torsoR(y.waist) + e;
+    const belt = new THREE.Mesh(new THREE.TorusGeometry(r, 0.006 * h, 8, 48), fabric(item, null));
+    belt.rotation.x = Math.PI / 2; belt.scale.y = 0.72;
+    belt.position.y = y.waist;
+    const buckle = new THREE.Mesh(new THREE.BoxGeometry(0.025 * h, 0.018 * h, 0.004 * h), new THREE.MeshStandardMaterial({ color: 0xc9b37e, metalness: 0.8, roughness: 0.3 }));
+    buckle.position.set(0, y.waist, r * 0.72 + 0.004 * h);
+    g.add(belt, buckle);
+  } else if (cat === "Scarves") {
+    const sc = new THREE.Mesh(new THREE.TorusGeometry(S.neckR + 0.02 * h, 0.014 * h, 12, 32), fabric(item, null));
+    sc.rotation.x = Math.PI / 2 - 0.2; sc.position.y = y.shoulder + 0.02 * h;
+    const tail = new THREE.Mesh(new THREE.BoxGeometry(0.035 * h, 0.16 * h, 0.01 * h), fabric(item, null));
+    tail.position.set(0.03 * h, y.shoulder - 0.06 * h, (torsoR(y.chest) + e) * 0.72 + 0.006 * h);
+    g.add(sc, tail);
+  } else if (cat === "Necklaces") {
+    const nk = new THREE.Mesh(new THREE.TorusGeometry(S.neckR + 0.018 * h, 0.0025 * h, 6, 40), new THREE.MeshStandardMaterial({ color: st.color || "#d4af37", metalness: 0.8, roughness: 0.25 }));
+    nk.rotation.x = Math.PI / 2 - 0.55; nk.position.set(0, y.shoulder - 0.01 * h, 0.012 * h);
+    g.add(nk);
+  } else if (cat === "Bracelets") {
+    const a = S.arms[0], p = lerp3(a.el, a.wr, 0.88);
+    const br = new THREE.Mesh(new THREE.TorusGeometry(S.foreR + 0.006 * h, 0.003 * h, 6, 24), new THREE.MeshStandardMaterial({ color: st.color || "#d4af37", metalness: 0.7, roughness: 0.3 }));
+    br.position.set(...p); br.rotation.x = Math.PI / 2;
+    g.add(br);
+  } else if (cat === "Bags") {
+    const a = S.arms[1], mat = fabric(item, null);
+    const bag = new THREE.Mesh(new THREE.BoxGeometry(0.15 * h, 0.12 * h, 0.05 * h), mat);
+    bag.position.set(a.wr[0] + 0.03 * h, a.wr[1] - 0.12 * h, 0.02 * h);
+    const strap = new THREE.Mesh(new THREE.TorusGeometry(0.04 * h, 0.004 * h, 6, 20, Math.PI), mat);
+    strap.position.set(a.wr[0] + 0.03 * h, a.wr[1] - 0.06 * h, 0.02 * h);
+    g.add(bag, strap);
+  } else {
+    return null;   // "Other" items stay in the closet but aren't drawn
+  }
+  return g;
 }
 
 let dressToken = 0;
 async function dress() {
-  if (!THREE) return;
+  if (!THREE || !S) return;
   const token = ++dressToken;
-  const M = measurements();
   const worn = Object.values(outfit).map(id => items.find(i => i.id === id)).filter(Boolean);
-  const meshes = [];
+  const groups = [];
   for (const item of worn) {
-    const { tex, aspect } = await getTexture(item);
-    const P = placement(item.category, M);
-    let w = P.w, hgt = w / aspect;
-    // Keep long items from going through the floor
-    if (P.top !== undefined) {
-      const lowest = P.maxBottom ?? 0;
-      if (P.top - hgt < lowest) { hgt = P.top - lowest; w = hgt * aspect; }
+    if (!item.style || !item.style.color) {       // older items: read their colour once
+      item.style = Object.assign(defaultStyle(item.category), item.style || {}, await analyzeBlob(item.image));
+      putItem(item);
     }
-    const cy = P.top !== undefined ? P.top - hgt / 2 : P.bottom !== undefined ? P.bottom + hgt / 2 : P.mid;
-    const mat = new THREE.MeshStandardMaterial({ map: tex, transparent: true, alphaTest: 0.08, side: THREE.DoubleSide, roughness: 0.85 });
-    let mesh;
-    if (P.flat) {
-      mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, hgt), mat);
-      mesh.position.set(P.x || 0, cy, P.z || 0);
-    } else {
-      const r = P.r + P.layer * 0.002 * M.h;
-      const theta = Math.min(Math.PI * 1.4, w / r);
-      const geo = new THREE.CylinderGeometry(r, r, hgt, 48, 1, true, -theta / 2, theta);
-      // Cylinder UVs run the other way round; mirror them so the picture reads correctly
-      const uv = geo.attributes.uv;
-      for (let i = 0; i < uv.count; i++) uv.setX(i, 1 - uv.getX(i));
-      mesh = new THREE.Mesh(geo, mat);
-      mesh.position.set(0, cy, 0);
-      mesh.scale.z = 0.72;
-      mat.side = THREE.FrontSide;
-    }
-    mesh.renderOrder = P.layer;
-    meshes.push(mesh);
+    const gm = await garment(item);
+    if (gm) groups.push(gm);
   }
   if (token !== dressToken) return;
-  clothesGroup.children.forEach(c => { c.geometry.dispose(); c.material.dispose(); });
+  clothesGroup.traverse(o => { if (o.isMesh) { o.geometry.dispose(); o.material.dispose(); } });
   clothesGroup.clear();
-  meshes.forEach(m => clothesGroup.add(m));
+  groups.forEach(gm => clothesGroup.add(gm));
 }
 
 // ---------- Outfit picker ----------
