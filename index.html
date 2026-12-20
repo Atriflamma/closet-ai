@@ -6,7 +6,13 @@
 <meta name="theme-color" content="#ffffff">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>Closet AI</title>
-<meta name="claude:search" content="A phone-style digital closet demo app. You take or upload an outfit photo, an on-device AI cuts out each clothing piece, and you save them to a filterable closet grid with a bottom tab bar for Closet, Scan and Body. You can also trace around small items by hand. Similar to wardrobe organizer apps.">
+<meta name="claude:search" content="A phone-style digital closet demo app. An on-device AI cuts clothing pieces out of outfit photos into a filterable closet grid, and a rotatable 3D mannequin shaped by height, weight and a body photo can be dressed with those pieces. Tabs for Closet, Scan and Body. Similar to wardrobe organizer apps.">
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+} }
+</script>
 <style>
   :root {
     --bg: #ffffff; --surface: #f4f4f5; --text: #18181b; --muted: #71717a;
@@ -109,6 +115,22 @@
   .row2 .btn { margin-top: 10px; }
   h2 { font-size: 17px; margin: 0 0 4px; }
 
+  /* Step 3: 3D body */
+  #stage { position: relative; height: 56vh; min-height: 320px; background: var(--surface); border-radius: 16px; overflow: hidden; touch-action: none; }
+  #stage canvas { display: block; width: 100%; height: 100%; }
+  #stageMsg { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 14px; text-align: center; padding: 20px; }
+  .hint { position: absolute; left: 0; right: 0; bottom: 8px; text-align: center; font-size: 12px; color: var(--muted); pointer-events: none; }
+  .strip { display: flex; gap: 8px; overflow-x: auto; padding: 4px 0 8px; scrollbar-width: none; }
+  .strip::-webkit-scrollbar { display: none; }
+  .strip button { flex: none; width: 72px; height: 72px; border-radius: 12px; border: 2px solid transparent; background: var(--bg) center/contain no-repeat; cursor: pointer; padding: 0; }
+  .strip button.on { border-color: var(--accent); }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  input[type=number] { width: 100%; margin-top: 6px; padding: 12px; font-size: 16px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+  .seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 6px; }
+  .seg button { padding: 10px 4px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font-size: 14px; cursor: pointer; }
+  .seg button.on { background: var(--text); color: var(--bg); border-color: var(--text); }
+  .card h2 + .note { margin-top: 0; }
+
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme=light]) { --bg: #0b0b0c; --surface: #1c1c1f; --text: #f4f4f5; --muted: #a1a1aa; --line: #2e2e33; }
     :root:not([data-theme=light]) .item span { background: rgba(0,0,0,.65); }
@@ -177,12 +199,30 @@
 
   <!-- BODY -->
   <section class="view" id="view-body">
+    <div id="stage"><div id="stageMsg">Loading 3D…</div><div class="hint">Drag to turn · pinch to zoom</div></div>
+
+    <div class="card" style="margin-top:14px">
+      <h2>Outfit</h2>
+      <p class="note" id="outfitNote">Tap items from your closet to put them on. Tap again to take them off.</p>
+      <div class="strip" id="outfitStrip"></div>
+      <button class="btn secondary" id="clearOutfit">Take everything off</button>
+    </div>
+
     <div class="card">
-      <b>Your 3D body</b>
-      <p class="note">
-        Coming in Step 3: enter your height and weight, optionally take one full-body photo,
-        and get a 3D mannequin shaped like you that you can rotate and dress with your closet items.
-      </p>
+      <h2>Your body</h2>
+      <p class="note">An estimate from a few numbers. Nothing leaves your phone.</p>
+      <div class="grid2">
+        <label class="field">Height (cm)<input type="number" id="bodyHeight" min="120" max="220" inputmode="numeric"></label>
+        <label class="field">Weight (kg)<input type="number" id="bodyWeight" min="30" max="200" inputmode="numeric"></label>
+      </div>
+      <label class="field">Body type</label>
+      <div class="seg" id="bodyType">
+        <button data-v="m">Masculine</button><button data-v="n">In between</button><button data-v="f">Feminine</button>
+      </div>
+      <button class="btn secondary" id="shapePhoto">Shape from a full-body photo</button>
+      <input type="file" id="shapeInput" accept="image/*" hidden>
+      <div class="status" id="shapeStatus"></div>
+      <button class="btn secondary" id="resetShape" hidden>Undo photo shaping</button>
     </div>
   </section>
 </main>
@@ -266,6 +306,7 @@ function showView(name) {
   document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + name));
   document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.view === name));
   $("title").textContent = { closet: "Closet", scan: "Scan", body: "Body" }[name];
+  document.dispatchEvent(new CustomEvent("viewchange", { detail: name }));
   $("subtitle").textContent = name === "closet" ? `${items.length} item${items.length === 1 ? "" : "s"}`
     : name === "scan" ? "Add clothes to your closet" : "Try outfits on your shape";
 }
@@ -754,6 +795,339 @@ lc.addEventListener("pointerup", async () => {
   const blob = await cropToBlob(c, x, y, w, h);
   addFound(blob, "Other", "");
   endLasso();
+});
+
+
+// =====================================================================
+// Step 3: an estimated 3D body (three.js) that you can dress with
+// your closet items. Clothes are shown as curved "stickers" on the body.
+// =====================================================================
+const BODY_KEY = "closet-ai-body", OUTFIT_KEY = "closet-ai-outfit";
+const loadJSON = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const saveJSON = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+let body = Object.assign({ height: 175, weight: 70, type: "n", photo: null }, loadJSON(BODY_KEY, {}));
+let outfit = loadJSON(OUTFIT_KEY, {});      // category -> item id
+let THREE = null, scene, camera, renderer, controls, bodyGroup, clothesGroup, started = false;
+const textureCache = new Map();
+
+// Average proportions (fractions of height). Half-widths are for the front view.
+const SHAPES = {
+  m: { shoulder: 0.125, chest: 0.098, waist: 0.083, hip: 0.094 },
+  f: { shoulder: 0.112, chest: 0.092, waist: 0.072, hip: 0.104 },
+};
+SHAPES.n = Object.fromEntries(Object.keys(SHAPES.m).map(k => [k, (SHAPES.m[k] + SHAPES.f[k]) / 2]));
+
+function measurements() {
+  const h = body.height / 100;
+  const bmi = body.weight / (h * h);
+  const g = Math.min(1.45, Math.max(0.82, Math.sqrt(bmi / 22)));   // how full the body is
+  const base = SHAPES[body.type] || SHAPES.n;
+  const w = {};
+  for (const k in base) {
+    let v = base[k] * g;
+    if (body.photo && body.photo[k]) v = Math.min(v * 1.35, Math.max(v * 0.72, body.photo[k]));
+    w[k] = v * h;
+  }
+  return {
+    h, g,
+    shoulderR: w.shoulder * 0.86, chestR: w.chest, waistR: w.waist, hipR: w.hip,
+    y: { top: h, chin: 0.87 * h, shoulder: 0.815 * h, chest: 0.73 * h, waist: 0.62 * h, hip: 0.52 * h, crotch: 0.475 * h, knee: 0.285 * h, ankle: 0.045 * h },
+  };
+}
+
+async function startBody() {
+  if (started) return;
+  started = true;
+  try {
+    THREE = await import("three");
+    const { OrbitControls } = await import("three/addons/controls/OrbitControls.js");
+    const stage = $("stage");
+    renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setPixelRatio(Math.min(2, devicePixelRatio));
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    stage.prepend(renderer.domElement);
+    scene = new THREE.Scene();
+    camera = new THREE.PerspectiveCamera(30, 1, 0.05, 50);
+    controls = new OrbitControls(camera, renderer.domElement);
+    controls.enablePan = false;
+    controls.enableDamping = true;
+    controls.minDistance = 1.2; controls.maxDistance = 7;
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x8a8a8a, 2.2));
+    const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+    sun.position.set(1.5, 3, 2.5);
+    scene.add(sun);
+    const back = new THREE.DirectionalLight(0xffffff, 0.6);
+    back.position.set(-2, 2, -2);
+    scene.add(back);
+    const floor = new THREE.Mesh(new THREE.CircleGeometry(0.6, 48), new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.08 }));
+    floor.rotation.x = -Math.PI / 2;
+    scene.add(floor);
+    bodyGroup = new THREE.Group(); clothesGroup = new THREE.Group();
+    scene.add(bodyGroup, clothesGroup);
+    new ResizeObserver(resize).observe(stage);
+    resize();
+    buildBody(true);
+    $("stageMsg").remove();
+    renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
+  } catch (err) {
+    console.error(err);
+    $("stageMsg").textContent = "3D couldn't load. Check your internet connection and reopen this tab.";
+    started = false;
+  }
+}
+
+function resize() {
+  const r = $("stage").getBoundingClientRect();
+  if (!r.width || !renderer) return;
+  renderer.setSize(r.width, r.height, false);
+  camera.aspect = r.width / r.height;
+  camera.updateProjectionMatrix();
+}
+
+// ---------- Build the mannequin from simple shapes ----------
+function limb(a, b, radius, mat) {
+  const A = new THREE.Vector3(...a), B = new THREE.Vector3(...b);
+  const len = A.distanceTo(B);
+  const m = new THREE.Mesh(new THREE.CapsuleGeometry(radius, Math.max(0.001, len), 6, 16), mat);
+  m.position.copy(A).add(B).multiplyScalar(0.5);
+  m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), B.clone().sub(A).normalize());
+  return m;
+}
+
+function buildBody(resetCamera) {
+  if (!THREE) return;
+  bodyGroup.clear();
+  const M = measurements(), { h, y } = M;
+  const mat = new THREE.MeshStandardMaterial({ color: 0xd9c4b0, roughness: 0.75 });
+  const neckR = 0.028 * h * Math.sqrt(M.g);
+
+  // Torso: a lathe (spun outline), squashed front-to-back
+  const pts = [
+    [0.001, y.crotch - 0.01], [M.hipR * 0.85, y.crotch], [M.hipR, y.hip], [(M.hipR + M.waistR) / 2, (y.hip + y.waist) / 2],
+    [M.waistR, y.waist], [(M.waistR + M.chestR) / 2, (y.waist + y.chest) / 2], [M.chestR, y.chest],
+    [M.shoulderR * 0.98, y.shoulder - 0.03 * h], [M.shoulderR * 0.7, y.shoulder], [neckR * 1.3, y.shoulder + 0.012 * h],
+    [neckR, y.shoulder + 0.02 * h], [neckR, y.chin + 0.01 * h], [0.001, y.chin + 0.01 * h],
+  ].map(([r, yy]) => new THREE.Vector2(r, yy));
+  const torso = new THREE.Mesh(new THREE.LatheGeometry(pts, 48), mat);
+  torso.scale.z = 0.7;
+  bodyGroup.add(torso);
+
+  // Head
+  const head = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 24), mat);
+  head.scale.set(0.062 * h, 0.075 * h, 0.07 * h);
+  head.position.set(0, y.top - 0.075 * h, 0.004 * h);
+  bodyGroup.add(head);
+
+  // Arms (relaxed A-pose)
+  const armR = 0.03 * h * M.g, foreR = 0.024 * h * M.g;
+  for (const s of [-1, 1]) {
+    const sh = [s * M.shoulderR * 0.95, y.shoulder - 0.025 * h, 0];
+    const el = [s * (M.shoulderR * 0.95 + 0.045 * h), y.shoulder - 0.19 * h, -0.01 * h];
+    const wr = [s * (M.shoulderR * 0.95 + 0.075 * h), y.shoulder - 0.345 * h, 0.01 * h];
+    bodyGroup.add(limb(sh, el, armR, mat), limb(el, wr, foreR, mat));
+    const hand = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 12), mat);
+    hand.scale.set(0.022 * h, 0.045 * h, 0.012 * h);
+    hand.position.set(wr[0] + s * 0.006 * h, wr[1] - 0.045 * h, wr[2]);
+    bodyGroup.add(hand);
+    // Legs
+    const hipJ = [s * M.hipR * 0.5, y.crotch + 0.03 * h, 0];
+    const knee = [s * M.hipR * 0.42, y.knee, 0.004 * h];
+    const ank = [s * M.hipR * 0.38, y.ankle + 0.02 * h, -0.004 * h];
+    bodyGroup.add(limb(hipJ, knee, M.hipR * 0.46, mat), limb(knee, ank, 0.036 * h * Math.sqrt(M.g), mat));
+    const foot = new THREE.Mesh(new THREE.CapsuleGeometry(0.022 * h, 0.08 * h, 4, 12), mat);
+    foot.rotation.x = Math.PI / 2;
+    foot.position.set(ank[0], 0.022 * h, 0.035 * h);
+    bodyGroup.add(foot);
+  }
+  if (resetCamera) {
+    controls.target.set(0, h * 0.52, 0);
+    camera.position.set(0, h * 0.6, h * 2.4);
+  }
+  dress();
+}
+
+// ---------- Clothes ----------
+// Where each kind of item goes: anchor height, width, which way to anchor, wrap radius, layer
+function placement(cat, M) {
+  const { h, y } = M, big = Math.max(M.chestR, M.hipR);
+  switch (cat) {
+    case "Tops":       return { top: y.shoulder + 0.03 * h, w: M.shoulderR * 2 * 1.45, r: big * 1.08, layer: 3 };
+    case "Outerwear":  return { top: y.shoulder + 0.035 * h, w: M.shoulderR * 2 * 1.6, r: big * 1.16, layer: 6 };
+    case "Dresses":    return { top: y.shoulder + 0.025 * h, w: M.hipR * 2 * 1.35, r: big * 1.1, layer: 4 };
+    case "Bottoms":    return { top: y.waist + 0.015 * h, w: M.hipR * 2 * 1.18, r: M.hipR * 1.06, layer: 2, maxBottom: 0.01 * h };
+    case "Belts":      return { mid: y.waist - 0.005 * h, w: M.waistR * 2 * 1.15, r: big * 1.12, layer: 5 };
+    case "Shoes":      return { bottom: 0, w: M.hipR * 2 * 1.25, flat: true, z: 0.07 * h, layer: 3 };
+    case "Socks":      return { bottom: 0.015 * h, w: M.hipR * 2 * 1.0, flat: true, z: 0.04 * h, layer: 1 };
+    case "Hats":       return { bottom: y.top - 0.06 * h, w: 0.062 * h * 2 * 1.35, r: 0.07 * h, layer: 3 };
+    case "Sunglasses": return { mid: y.top - 0.068 * h, w: 0.062 * h * 2 * 1.05, r: 0.075 * h, layer: 4 };
+    case "Necklaces":  return { top: y.shoulder + 0.01 * h, w: M.chestR * 2 * 0.75, r: big * 1.09, layer: 7 };
+    case "Scarves":    return { top: y.shoulder + 0.03 * h, w: M.shoulderR * 2 * 0.9, r: big * 1.18, layer: 7 };
+    case "Bags":       return { mid: y.hip, w: 0.2 * h, flat: true, x: M.shoulderR + 0.12 * h, z: 0.03 * h, layer: 8 };
+    case "Bracelets":  return { mid: y.shoulder - 0.34 * h, w: 0.06 * h, flat: true, x: M.shoulderR * 0.95 + 0.075 * h, z: 0.03 * h, layer: 8 };
+    default:           return { top: y.chest + 0.05 * h, w: M.chestR * 2, r: big * 1.12, layer: 5 };
+  }
+}
+
+function getTexture(item) {
+  if (textureCache.has(item.id)) return textureCache.get(item.id);
+  const p = createImageBitmap(item.image, { imageOrientation: "flipY" }).then(bmp => {
+    const t = new THREE.Texture(bmp);
+    t.flipY = false;
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = 4;
+    t.needsUpdate = true;
+    return { tex: t, aspect: bmp.width / bmp.height };
+  });
+  textureCache.set(item.id, p);
+  return p;
+}
+
+let dressToken = 0;
+async function dress() {
+  if (!THREE) return;
+  const token = ++dressToken;
+  const M = measurements();
+  const worn = Object.values(outfit).map(id => items.find(i => i.id === id)).filter(Boolean);
+  const meshes = [];
+  for (const item of worn) {
+    const { tex, aspect } = await getTexture(item);
+    const P = placement(item.category, M);
+    let w = P.w, hgt = w / aspect;
+    // Keep long items from going through the floor
+    if (P.top !== undefined) {
+      const lowest = P.maxBottom ?? 0;
+      if (P.top - hgt < lowest) { hgt = P.top - lowest; w = hgt * aspect; }
+    }
+    const cy = P.top !== undefined ? P.top - hgt / 2 : P.bottom !== undefined ? P.bottom + hgt / 2 : P.mid;
+    const mat = new THREE.MeshStandardMaterial({ map: tex, transparent: true, alphaTest: 0.08, side: THREE.DoubleSide, roughness: 0.85 });
+    let mesh;
+    if (P.flat) {
+      mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, hgt), mat);
+      mesh.position.set(P.x || 0, cy, P.z || 0);
+    } else {
+      const r = P.r + P.layer * 0.002 * M.h;
+      const theta = Math.min(Math.PI * 1.4, w / r);
+      const geo = new THREE.CylinderGeometry(r, r, hgt, 48, 1, true, -theta / 2, theta);
+      // Cylinder UVs run the other way round; mirror them so the picture reads correctly
+      const uv = geo.attributes.uv;
+      for (let i = 0; i < uv.count; i++) uv.setX(i, 1 - uv.getX(i));
+      mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(0, cy, 0);
+      mesh.scale.z = 0.72;
+      mat.side = THREE.FrontSide;
+    }
+    mesh.renderOrder = P.layer;
+    meshes.push(mesh);
+  }
+  if (token !== dressToken) return;
+  clothesGroup.children.forEach(c => { c.geometry.dispose(); c.material.dispose(); });
+  clothesGroup.clear();
+  meshes.forEach(m => clothesGroup.add(m));
+}
+
+// ---------- Outfit picker ----------
+function renderStrip() {
+  const strip = $("outfitStrip");
+  strip.querySelectorAll("button").forEach(b => URL.revokeObjectURL(b.dataset.url));
+  strip.innerHTML = "";
+  // forget worn items that were deleted
+  for (const [c, id] of Object.entries(outfit)) if (!items.some(i => i.id === id)) delete outfit[c];
+  saveJSON(OUTFIT_KEY, outfit);
+  const sorted = [...items].sort((a, b) => CATEGORIES.indexOf(a.category) - CATEGORIES.indexOf(b.category));
+  for (const it of sorted) {
+    const b = document.createElement("button");
+    const url = URL.createObjectURL(it.image);
+    b.dataset.url = url;
+    b.style.backgroundImage = `url(${url})`;
+    b.title = `${it.name || it.category} (${it.category})`;
+    b.setAttribute("aria-label", b.title);
+    b.classList.toggle("on", outfit[it.category] === it.id);
+    b.onclick = () => {
+      if (outfit[it.category] === it.id) delete outfit[it.category]; else outfit[it.category] = it.id;
+      saveJSON(OUTFIT_KEY, outfit);
+      renderStrip();
+      dress();
+    };
+    strip.appendChild(b);
+  }
+  $("outfitNote").textContent = items.length
+    ? "Tap items from your closet to put them on. One item per category; tap again to take it off."
+    : "Your closet is empty. Scan some clothes first, then come back to try them on.";
+  $("clearOutfit").hidden = !Object.keys(outfit).length;
+}
+$("clearOutfit").onclick = () => { outfit = {}; saveJSON(OUTFIT_KEY, outfit); renderStrip(); dress(); };
+
+// ---------- Body settings ----------
+function renderBodyForm() {
+  $("bodyHeight").value = body.height;
+  $("bodyWeight").value = body.weight;
+  document.querySelectorAll("#bodyType button").forEach(b => b.classList.toggle("on", b.dataset.v === body.type));
+  $("resetShape").hidden = !body.photo;
+  if (body.photo) $("shapeStatus").textContent = "Shaped from your photo.";
+}
+function updateBody() { saveJSON(BODY_KEY, body); renderBodyForm(); buildBody(false); }
+$("bodyHeight").onchange = e => { const v = +e.target.value; if (v >= 120 && v <= 220) body.height = v; updateBody(); };
+$("bodyWeight").onchange = e => { const v = +e.target.value; if (v >= 30 && v <= 200) body.weight = v; updateBody(); };
+document.querySelectorAll("#bodyType button").forEach(b => b.onclick = () => { body.type = b.dataset.v; updateBody(); });
+$("resetShape").onclick = () => { body.photo = null; $("shapeStatus").textContent = ""; updateBody(); };
+
+// ---------- Shape from a full-body photo ----------
+// Uses the same clothes AI to find the person's outline, then measures how wide
+// the shoulders, chest, waist and hips are compared with their height.
+$("shapePhoto").onclick = () => $("shapeInput").click();
+$("shapeInput").onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  const st = $("shapeStatus");
+  $("shapePhoto").disabled = true;
+  try {
+    st.textContent = "Getting the AI ready…";
+    const img = await blobToImage(await shrinkImage(file, 768));
+    const seg = await getSegmenter();
+    st.textContent = "Measuring your shape…";
+    const res = await seg(img.src);
+    const w = res[0].mask.width, hh = res[0].mask.height;
+    const person = new Uint8Array(w * hh), torso = new Uint8Array(w * hh);
+    for (const r of res) {
+      if (r.label === "Background") continue;
+      const notTorso = ["Left-arm", "Right-arm", "Hair", "Bag"].includes(r.label);
+      for (let i = 0; i < r.mask.data.length; i++) if (r.mask.data[i]) { person[i] = 1; if (!notTorso) torso[i] = 1; }
+    }
+    let top = -1, bottom = -1, sx = 0, n = 0;
+    for (let yy = 0; yy < hh; yy++) for (let x = 0; x < w; x++) if (person[yy * w + x]) { if (top < 0) top = yy; bottom = yy; sx += x; n++; }
+    const H = bottom - top;
+    if (top < 0 || H < hh * 0.5 || top < 2 || bottom > hh - 3) throw new Error("whole body not visible");
+    const cx = Math.round(sx / n);
+    const widthAt = frac => {
+      const yy = Math.round(top + frac * H);
+      let best = 0;
+      for (let d = -2; d <= 2; d++) {            // average a few rows
+        const row = (yy + d) * w;
+        let l = cx, r = cx, gap = 0;
+        while (l > 0 && (torso[row + l - 1] || (++gap < 4))) { if (torso[row + l - 1]) gap = 0; l--; }
+        gap = 0;
+        while (r < w - 1 && (torso[row + r + 1] || (++gap < 4))) { if (torso[row + r + 1]) gap = 0; r++; }
+        best += (r - l) / 5;
+      }
+      return best / H / 2;   // half-width as a fraction of height
+    };
+    body.photo = { shoulder: widthAt(0.19), chest: widthAt(0.27), waist: widthAt(0.38), hip: widthAt(0.48) };
+    st.textContent = "Shaped from your photo.";
+    updateBody();
+  } catch (err) {
+    console.error(err);
+    st.textContent = err.message === "whole body not visible"
+      ? "I couldn't see your whole body. Stand facing the camera, head to feet in the frame, arms a little away from your sides."
+      : "The AI couldn't run here. Your height, weight and body type still shape the body.";
+  } finally { $("shapePhoto").disabled = false; }
+};
+
+document.addEventListener("viewchange", e => {
+  if (e.detail !== "body") return;
+  renderBodyForm();
+  renderStrip();
+  startBody().then(() => { resize(); dress(); });
 });
 
 function blobToImage(blob) {

@@ -9,6 +9,7 @@ A phone-friendly web app that turns outfit photos into a digital closet.
   so each piece shows whole.
 - **Draw around it**: trace jewelry, socks or anything the AI missed.
 - **Closet**: browse saved pieces by category. Photos stay on the device.
-- **Body** (coming next): an estimated 3D body to try outfits on.
+- **Body**: a 3D mannequin (three.js) shaped from your height, weight, body type
+  and optionally one full-body photo. Tap closet items to put them on.
 
 Everything is one file (`index.html`) with the AI model in `models/`. No build step.
